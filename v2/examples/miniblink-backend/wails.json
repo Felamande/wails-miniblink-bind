@@ -1,0 +1,9 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "miniblink-backend",
+  "outputfilename": "miniblink-backend",
+  "author": {
+    "name": "Wails",
+    "email": ""
+  }
+}

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Miniblink Backend</title>
+    <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<main>
+    <section class="panel">
+        <p class="eyebrow">Wails v2 Windows backend</p>
+        <h1>Miniblink backend example</h1>
+        <p class="intro">
+            This app uses the normal Wails public API. Build it with the
+            <code>miniblink</code> tag to select Miniblink instead of WebView2.
+        </p>
+        <div class="form">
+            <input id="name" value="Miniblink" aria-label="Name">
+            <button id="check" type="button">Check backend</button>
+        </div>
+        <pre id="result">Waiting for Wails runtime...</pre>
+    </section>
+</main>
+<script src="./main.js"></script>
+</body>
+</html>
