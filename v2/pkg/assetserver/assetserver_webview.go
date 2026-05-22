@@ -52,6 +52,13 @@ func (d *AssetServer) ServeWebViewRequest(req webview.Request) {
 	}
 }
 
+// ServeWebViewRequestSync processes a WebView request on the current goroutine.
+// Miniblink's basic URL hook expects replacement data before the callback
+// returns, so it cannot use the asynchronous WebView2 dispatch path.
+func (d *AssetServer) ServeWebViewRequestSync(req webview.Request) {
+	d.processWebViewRequest(req)
+}
+
 func (d *AssetServer) processWebViewRequest(r webview.Request) {
 	uri, _ := r.URL()
 	d.processWebViewRequestInternal(r)

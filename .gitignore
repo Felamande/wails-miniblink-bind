@@ -10,7 +10,7 @@
 
 # Output of the go coverage tool, specifically when used with LiteIDE
 *.out
-
+vendor
 examples/**/example*
 !examples/**/*.*
 cmd/wails/wails
@@ -97,3 +97,5 @@ v2/cmd/wails/internal/commands/initialise/templates/testtemplates/
 /v3/testiosapp/
 go.work
 go.work.sum
+miniblink108
+.claude

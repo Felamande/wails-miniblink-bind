@@ -10,16 +10,13 @@ import (
 	"log"
 	"net"
 	"net/url"
-	"os"
 	"runtime"
 	"strings"
 	"sync"
 	"text/template"
 	"time"
-	"unsafe"
 
 	"github.com/bep/debounce"
-	"github.com/wailsapp/go-webview2/pkg/edge"
 	"github.com/wailsapp/wails/v2/internal/binding"
 	"github.com/wailsapp/wails/v2/internal/frontend"
 	"github.com/wailsapp/wails/v2/internal/frontend/desktop/windows/win32"
@@ -31,7 +28,6 @@ import (
 	w32consts "github.com/wailsapp/wails/v2/internal/platform/win32"
 	"github.com/wailsapp/wails/v2/internal/system/operatingsystem"
 	"github.com/wailsapp/wails/v2/pkg/assetserver"
-	"github.com/wailsapp/wails/v2/pkg/assetserver/webview"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 	w "golang.org/x/sys/windows"
@@ -50,7 +46,7 @@ type Frontend struct {
 
 	frontendOptions *options.App
 	logger          *logger.Logger
-	chromium        *edge.Chromium
+	browser         browserBackend
 	debug           bool
 	devtoolsEnabled bool
 
@@ -73,9 +69,9 @@ type Frontend struct {
 
 	// Pending JS callbacks are batched to avoid saturating WebView2's
 	// ExecuteScript queue under heavy concurrent Go->JS call load.
-	callbackMu      sync.Mutex
+	callbackMu       sync.Mutex
 	pendingCallbacks []string
-	drainScheduled  bool
+	drainScheduled   bool
 }
 
 func NewFrontend(ctx context.Context, appoptions *options.App, myLogger *logger.Logger, appBindings *binding.Bindings, dispatcher frontend.Dispatcher) *Frontend {
@@ -161,13 +157,13 @@ func (f *Frontend) WindowSetDarkTheme() {
 func (f *Frontend) Run(ctx context.Context) error {
 	f.ctx = ctx
 
-	f.chromium = edge.NewChromium()
+	f.browser = newBrowserBackend(f)
 
 	if f.frontendOptions.SingleInstanceLock != nil {
 		SetupSingleInstance(f.frontendOptions.SingleInstanceLock.UniqueId)
 	}
 
-	mainWindow := NewWindow(nil, f.frontendOptions, f.versionInfo, f.chromium)
+	mainWindow := NewWindow(nil, f.frontendOptions, f.versionInfo, f.browser)
 	f.mainWindow = mainWindow
 
 	var _debug = ctx.Value("debug")
@@ -181,7 +177,7 @@ func (f *Frontend) Run(ctx context.Context) error {
 	}
 
 	f.WindowCenter()
-	f.setupChromium()
+	f.setupBrowser()
 
 	mainWindow.OnSize().Bind(func(arg *winc.Event) {
 		if f.frontendOptions.Frameless {
@@ -209,11 +205,11 @@ func (f *Frontend) Run(ctx context.Context) error {
 		if f.resizeDebouncer != nil {
 			f.resizeDebouncer(func() {
 				f.mainWindow.Invoke(func() {
-					f.chromium.Resize()
+					f.browser.Resize()
 				})
 			})
 		} else {
-			f.chromium.Resize()
+			f.browser.Resize()
 		}
 	})
 
@@ -391,27 +387,7 @@ func (f *Frontend) WindowSetBackgroundColour(col *options.RGBA) {
 	f.mainWindow.Invoke(func() {
 		win32.SetBackgroundColour(f.mainWindow.Handle(), col.R, col.G, col.B)
 
-		controller := f.chromium.GetController()
-		controller2 := controller.GetICoreWebView2Controller2()
-
-		backgroundCol := edge.COREWEBVIEW2_COLOR{
-			A: col.A,
-			R: col.R,
-			G: col.G,
-			B: col.B,
-		}
-
-		// WebView2 only has 0 and 255 as valid values.
-		if backgroundCol.A > 0 && backgroundCol.A < 255 {
-			backgroundCol.A = 255
-		}
-
-		if f.frontendOptions.Windows != nil && f.frontendOptions.Windows.WebviewIsTransparent {
-			backgroundCol.A = 0
-		}
-
-		err := controller2.PutDefaultBackgroundColor(backgroundCol)
-		if err != nil {
+		if err := f.browser.SetBackgroundColour(col); err != nil {
 			log.Fatal(err)
 		}
 	})
@@ -469,149 +445,14 @@ func (f *Frontend) WindowPrint() {
 	f.ExecJS("window.print();")
 }
 
-func (f *Frontend) setupChromium() {
-	chromium := f.chromium
-
-	disableFeatues := []string{}
-	if !f.frontendOptions.EnableFraudulentWebsiteDetection {
-		disableFeatues = append(disableFeatues, "msSmartScreenProtection")
-	}
-
-	if opts := f.frontendOptions.Windows; opts != nil {
-		chromium.DataPath = opts.WebviewUserDataPath
-		chromium.BrowserPath = opts.WebviewBrowserPath
-
-		if opts.WebviewGpuIsDisabled {
-			chromium.AdditionalBrowserArgs = append(chromium.AdditionalBrowserArgs, "--disable-gpu")
-		}
-		if opts.WebviewDisableRendererCodeIntegrity {
-			disableFeatues = append(disableFeatues, "RendererCodeIntegrity")
-		}
-	}
-
-	if len(disableFeatues) > 0 {
-		arg := fmt.Sprintf("--disable-features=%s", strings.Join(disableFeatues, ","))
-		chromium.AdditionalBrowserArgs = append(chromium.AdditionalBrowserArgs, arg)
-	}
-
-	if f.frontendOptions.DragAndDrop != nil && f.frontendOptions.DragAndDrop.DisableWebViewDrop {
-		if err := chromium.AllowExternalDrag(false); err != nil {
-			f.logger.Warning("WebView failed to set AllowExternalDrag to false!")
-		}
-	}
-
-	chromium.MessageCallback = f.processMessage
-	chromium.MessageWithAdditionalObjectsCallback = f.processMessageWithAdditionalObjects
-	chromium.WebResourceRequestedCallback = f.processRequest
-	chromium.NavigationCompletedCallback = f.navigationCompleted
-	chromium.AcceleratorKeyCallback = func(vkey uint) bool {
-		if vkey == w32.VK_F12 && f.devtoolsEnabled {
-			var keyState [256]byte
-			if w32.GetKeyboardState(keyState[:]) {
-				// Check if CTRL is pressed
-				if keyState[w32.VK_CONTROL]&0x80 != 0 && keyState[w32.VK_SHIFT]&0x80 != 0 {
-					chromium.OpenDevToolsWindow()
-					return true
-				}
-			} else {
-				f.logger.Error("Call to GetKeyboardState failed")
-			}
-		}
-		w32.PostMessage(f.mainWindow.Handle(), w32.WM_KEYDOWN, uintptr(vkey), 0)
-		return false
-	}
-	chromium.ProcessFailedCallback = func(sender *edge.ICoreWebView2, args *edge.ICoreWebView2ProcessFailedEventArgs) {
-		kind, err := args.GetProcessFailedKind()
-		if err != nil {
-			f.logger.Error("GetProcessFailedKind: %s", err)
-			return
-		}
-
-		f.logger.Error("WebVie2wProcess failed with kind %d", kind)
-		switch kind {
-		case edge.COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED:
-			// => The app has to recreate a new WebView to recover from this failure.
-			messages := windows.DefaultMessages()
-			if f.frontendOptions.Windows != nil && f.frontendOptions.Windows.Messages != nil {
-				messages = f.frontendOptions.Windows.Messages
-			}
-			winc.Errorf(f.mainWindow, "%s", messages.WebView2ProcessCrash)
-			os.Exit(-1)
-		case edge.COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
-			edge.COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED:
-			// => A new render process is created automatically and navigated to an error page.
-			// => Make sure that the error page is shown.
-			if !f.hasStarted {
-				// NavgiationCompleted didn't come in, make sure the chromium is shown
-				chromium.Show()
-			}
-			if !f.mainWindow.hasBeenShown {
-				// The window has never been shown, make sure to show it
-				f.ShowWindow()
-			}
-		}
-	}
-
-	chromium.Embed(f.mainWindow.Handle())
-
-	if chromium.HasCapability(edge.SwipeNavigation) {
-		swipeGesturesEnabled := f.frontendOptions.Windows != nil && f.frontendOptions.Windows.EnableSwipeGestures
-		err := chromium.PutIsSwipeNavigationEnabled(swipeGesturesEnabled)
-		if err != nil {
-			log.Fatal(err)
-		}
-	}
-	chromium.Resize()
-	settings, err := chromium.GetSettings()
-	if err != nil {
-		log.Fatal(err)
-	}
-	err = settings.PutAreDefaultContextMenusEnabled(f.debug || f.frontendOptions.EnableDefaultContextMenu)
-	if err != nil {
-		log.Fatal(err)
-	}
-	err = settings.PutAreDevToolsEnabled(f.devtoolsEnabled)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	if opts := f.frontendOptions.Windows; opts != nil {
-		if opts.ZoomFactor > 0.0 {
-			chromium.PutZoomFactor(opts.ZoomFactor)
-		}
-		err = settings.PutIsZoomControlEnabled(opts.IsZoomControlEnabled)
-		if err != nil {
-			log.Fatal(err)
-		}
-		err = settings.PutIsPinchZoomEnabled(!opts.DisablePinchZoom)
-		if err != nil {
-			log.Fatal(err)
-		}
-	}
-
-	err = settings.PutIsStatusBarEnabled(false)
-	if err != nil {
-		log.Fatal(err)
-	}
-	err = settings.PutAreBrowserAcceleratorKeysEnabled(false)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	if f.debug && f.frontendOptions.Debug.OpenInspectorOnStartup {
-		chromium.OpenDevToolsWindow()
-	}
-
+func (f *Frontend) setupBrowser() {
 	// Setup focus event handler
 	onFocus := f.mainWindow.OnSetFocus()
 	onFocus.Bind(f.onFocus)
 
-	// Set background colour
-	f.WindowSetBackgroundColour(f.frontendOptions.BackgroundColour)
-
-	chromium.SetGlobalPermission(edge.CoreWebView2PermissionStateAllow)
-	chromium.AddWebResourceRequestedFilter("*", edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
-	chromium.Navigate(f.startURL.String())
+	if err := f.browser.Setup(); err != nil {
+		log.Fatal(err)
+	}
 }
 
 type EventNotify struct {
@@ -632,64 +473,6 @@ func (f *Frontend) Notify(name string, data ...interface{}) {
 	f.ExecJS(`window.wails.EventsNotify('` + template.JSEscapeString(string(payload)) + `');`)
 }
 
-func (f *Frontend) processRequest(req *edge.ICoreWebView2WebResourceRequest, args *edge.ICoreWebView2WebResourceRequestedEventArgs) {
-	// Setting the UserAgent on the CoreWebView2Settings clears the whole default UserAgent of the Edge browser, but
-	// we want to just append our ApplicationIdentifier. So we adjust the UserAgent for every request.
-	if reqHeaders, err := req.GetHeaders(); err == nil {
-		useragent, _ := reqHeaders.GetHeader(assetserver.HeaderUserAgent)
-		useragent = strings.Join([]string{useragent, assetserver.WailsUserAgentValue}, " ")
-		reqHeaders.SetHeader(assetserver.HeaderUserAgent, useragent)
-		reqHeaders.Release()
-	}
-
-	if f.assets == nil {
-		// We are using the devServer let the WebView2 handle the request with its default handler
-		return
-	}
-
-	//Get the request
-	uri, _ := req.GetUri()
-	reqUri, err := url.ParseRequestURI(uri)
-	if err != nil {
-		f.logger.Error("Unable to parse equest uri %s: %s", uri, err)
-		return
-	}
-
-	if reqUri.Scheme != f.startURL.Scheme {
-		// Let the WebView2 handle the request with its default handler
-		return
-	} else if reqUri.Host != f.startURL.Host {
-		// Let the WebView2 handle the request with its default handler
-		return
-	}
-
-	webviewRequest, err := webview.NewRequest(
-		f.chromium.Environment(),
-		args,
-		func(fn func()) {
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
-			if f.mainWindow.InvokeRequired() {
-				var wg sync.WaitGroup
-				wg.Add(1)
-				f.mainWindow.Invoke(func() {
-					fn()
-					wg.Done()
-				})
-				wg.Wait()
-			} else {
-				fn()
-			}
-		})
-
-	if err != nil {
-		f.logger.Error("%s: NewRequest failed: %s", uri, err)
-		return
-	}
-
-	f.assets.ServeWebViewRequest(webviewRequest)
-}
-
 var edgeMap = map[string]uintptr{
 	"n-resize":  w32.HTTOP,
 	"ne-resize": w32.HTTOPRIGHT,
@@ -701,24 +484,7 @@ var edgeMap = map[string]uintptr{
 	"nw-resize": w32.HTTOPLEFT,
 }
 
-func (f *Frontend) processMessage(message string, sender *edge.ICoreWebView2, args *edge.ICoreWebView2WebMessageReceivedEventArgs) {
-	topSource, err := sender.GetSource()
-	if err != nil {
-		f.logger.Error("Unable to get source from sender: %s", err.Error())
-		return
-	}
-
-	senderSource, err := args.GetSource()
-	if err != nil {
-		f.logger.Error("Unable to get source from args: %s", err.Error())
-		return
-	}
-
-	// verify both topSource and sender are allowed origins
-	if !f.validBindingOrigin(topSource) || !f.validBindingOrigin(senderSource) {
-		return
-	}
-
+func (f *Frontend) processBrowserMessage(message string) {
 	if message == "drag" {
 		if !f.mainWindow.IsFullScreen() {
 			err := f.startDrag()
@@ -760,82 +526,6 @@ func (f *Frontend) processMessage(message string, sender *edge.ICoreWebView2, ar
 	}
 
 	go f.dispatchMessage(message)
-}
-
-func (f *Frontend) processMessageWithAdditionalObjects(message string, sender *edge.ICoreWebView2, args *edge.ICoreWebView2WebMessageReceivedEventArgs) {
-	topSource, err := sender.GetSource()
-	if err != nil {
-		f.logger.Error("Unable to get source from sender: %s", err.Error())
-		return
-	}
-
-	senderSource, err := args.GetSource()
-	if err != nil {
-		f.logger.Error("Unable to get source from args: %s", err.Error())
-		return
-	}
-
-	// verify both topSource and sender are allowed origins
-	if !f.validBindingOrigin(topSource) || !f.validBindingOrigin(senderSource) {
-		return
-	}
-
-	if strings.HasPrefix(message, "file:drop") {
-		if !f.frontendOptions.DragAndDrop.EnableFileDrop {
-			return
-		}
-		objs, err := args.GetAdditionalObjects()
-		if err != nil {
-			f.logger.Error("%s", err.Error())
-			return
-		}
-
-		defer objs.Release()
-
-		count, err := objs.GetCount()
-		if err != nil {
-			f.logger.Error("%s", err.Error())
-			return
-		}
-
-		files := make([]string, count)
-		for i := uint32(0); i < count; i++ {
-			_file, err := objs.GetValueAtIndex(i)
-			if err != nil {
-				f.logger.Error("cannot get value at %d : %s", i, err.Error())
-				return
-			}
-
-			if _file == nil {
-				f.logger.Warning("object at %d is not a file", i)
-				continue
-			}
-
-			file := (*edge.ICoreWebView2File)(unsafe.Pointer(_file))
-			defer file.Release()
-
-			filepath, err := file.GetPath()
-			if err != nil {
-				f.logger.Error("cannot get path for object at %d : %s", i, err.Error())
-				return
-			}
-
-			files[i] = filepath
-		}
-
-		var (
-			x = "0"
-			y = "0"
-		)
-		coords := strings.SplitN(message[10:], ":", 2)
-		if len(coords) == 2 {
-			x = coords[0]
-			y = coords[1]
-		}
-
-		go f.dispatchMessage(fmt.Sprintf("DD:%s:%s:%s", x, y, strings.Join(files, "\n")))
-		return
-	}
 }
 
 func (f *Frontend) validBindingOrigin(source string) bool {
@@ -922,7 +612,7 @@ func (f *Frontend) drainCallbacks() {
 	for _, s := range scripts {
 		sb.WriteString(s)
 	}
-	f.chromium.Eval(sb.String())
+	f.browser.Eval(sb.String())
 }
 
 func (f *Frontend) startDrag() error {
@@ -945,11 +635,11 @@ func (f *Frontend) startResize(border uintptr) error {
 
 func (f *Frontend) ExecJS(js string) {
 	f.mainWindow.Invoke(func() {
-		f.chromium.Eval(js)
+		f.browser.Eval(js)
 	})
 }
 
-func (f *Frontend) navigationCompleted(sender *edge.ICoreWebView2, args *edge.ICoreWebView2NavigationCompletedEventArgs) {
+func (f *Frontend) navigationCompleted() {
 	if f.frontendOptions.OnDomReady != nil {
 		go f.frontendOptions.OnDomReady(f.ctx)
 	}
@@ -967,14 +657,11 @@ func (f *Frontend) navigationCompleted(sender *edge.ICoreWebView2, args *edge.IC
 	}
 	f.hasStarted = true
 
-	// Hack to make it visible: https://github.com/MicrosoftEdge/WebView2Feedback/issues/1077#issuecomment-825375026
-	err := f.chromium.Hide()
-	if err != nil {
-		log.Fatal(err)
+	if err := f.browser.Hide(); err != nil {
+		f.logger.Warning("WebView failed to hide before initial show: %s", err)
 	}
-	err = f.chromium.Show()
-	if err != nil {
-		log.Fatal(err)
+	if err := f.browser.Show(); err != nil {
+		f.logger.Warning("WebView failed to show before initial show: %s", err)
 	}
 
 	if f.frontendOptions.StartHidden {
@@ -1040,7 +727,7 @@ func (f *Frontend) ShowWindow() {
 }
 
 func (f *Frontend) onFocus(arg *winc.Event) {
-	f.chromium.Focus()
+	f.browser.Focus()
 }
 
 func (f *Frontend) startSecondInstanceProcessor() {

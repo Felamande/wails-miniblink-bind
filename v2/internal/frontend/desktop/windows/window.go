@@ -6,8 +6,6 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/wailsapp/go-webview2/pkg/edge"
-
 	"github.com/wailsapp/wails/v2/internal/frontend/desktop/windows/win32"
 	"github.com/wailsapp/wails/v2/internal/system/operatingsystem"
 
@@ -37,7 +35,7 @@ type Window struct {
 	OnSuspend func()
 	OnResume  func()
 
-	chromium *edge.Chromium
+	browser browserBackend
 
 	// isMinimizing indicates whether the window is currently being minimized
 	// 标识窗口是否处于最小化状态,用于解决最小化/恢复时的闪屏问题
@@ -47,7 +45,7 @@ type Window struct {
 	isMinimizing bool
 }
 
-func NewWindow(parent winc.Controller, appoptions *options.App, versionInfo *operatingsystem.WindowsVersionInfo, chromium *edge.Chromium) *Window {
+func NewWindow(parent winc.Controller, appoptions *options.App, versionInfo *operatingsystem.WindowsVersionInfo, browser browserBackend) *Window {
 	windowsOptions := appoptions.Windows
 
 	result := &Window{
@@ -59,7 +57,7 @@ func NewWindow(parent winc.Controller, appoptions *options.App, versionInfo *ope
 		versionInfo:     versionInfo,
 		isActive:        true,
 		themeChanged:    true,
-		chromium:        chromium,
+		browser:         browser,
 
 		framelessWithDecorations: appoptions.Frameless && (windowsOptions == nil || !windowsOptions.DisableFramelessWindowDecorations),
 	}
@@ -224,7 +222,9 @@ func (w *Window) WndProc(msg uint32, wparam, lparam uintptr) uintptr {
 	case w32.WM_NCLBUTTONDOWN:
 		w32.SetFocus(w.Handle())
 	case w32.WM_MOVE, w32.WM_MOVING:
-		w.chromium.NotifyParentWindowPositionChanged()
+		if w.browser != nil {
+			w.browser.NotifyParentWindowPositionChanged()
+		}
 	case w32.WM_ACTIVATE:
 		//if !w.frontendOptions.Frameless {
 		w.themeChanged = true
@@ -268,7 +268,7 @@ func (w *Window) WndProc(msg uint32, wparam, lparam uintptr) uintptr {
 				rgrc := (*w32.RECT)(unsafe.Pointer(lparam))
 				if w.Form.IsFullScreen() {
 					// In Full-Screen mode we don't need to adjust anything
-					w.SetPadding(edge.Rect{})
+					w.SetPadding(browserPadding{})
 				} else if w.IsMaximised() {
 					// If the window is maximized we must adjust the client area to the work area of the monitor. Otherwise
 					// some content goes beyond the visible part of the monitor.
@@ -299,7 +299,7 @@ func (w *Window) WndProc(msg uint32, wparam, lparam uintptr) uintptr {
 							}
 						}
 					}
-					w.SetPadding(edge.Rect{})
+					w.SetPadding(browserPadding{})
 				} else {
 					// This is needed to workaround the resize flickering in frameless mode with WindowDecorations
 					// See: https://stackoverflow.com/a/6558508
@@ -308,7 +308,7 @@ func (w *Window) WndProc(msg uint32, wparam, lparam uintptr) uintptr {
 					// Increasing the bottom also worksaround the flickering but we would loose 1px of the WebView content
 					// therefore let's pad the content with 1px at the bottom.
 					rgrc.Bottom += 1
-					w.SetPadding(edge.Rect{Bottom: 1})
+					w.SetPadding(browserPadding{Bottom: 1})
 				}
 				return 0
 			}
@@ -357,11 +357,13 @@ func invokeSync[T any](cba *Window, fn func() (T, error)) (res T, err error) {
 // This fixes window flickering when minimizing/restoring frameless windows
 // 这修复了无边框窗口在最小化/恢复时的闪烁问题
 // Reference: https://github.com/wailsapp/wails/issues/3951
-func (w *Window) SetPadding(padding edge.Rect) {
+func (w *Window) SetPadding(padding browserPadding) {
 	// Skip SetPadding if window is being minimized to prevent flickering
 	// 如果窗口正在最小化,跳过设置padding以防止闪烁
 	if w.isMinimizing {
 		return
 	}
-	w.chromium.SetPadding(padding)
+	if w.browser != nil {
+		w.browser.SetPadding(padding)
+	}
 }
