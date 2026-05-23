@@ -16,4 +16,4 @@ to this in your browser, and you can call your Go code from devtools.
 
 ## Building
 
-To build a redistributable, production mode package, use `wails build`.
+To build a redistributable, production mode package with miniblink, replace official wails package to this repo in go.mod, use `wails build -tags "miniblink"`, then download miniblink dll binary and rename it to mb.dll and put it in the same directory of executable.
