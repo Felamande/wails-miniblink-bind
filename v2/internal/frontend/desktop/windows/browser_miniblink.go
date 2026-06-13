@@ -111,6 +111,10 @@ const (
 	mbLevelRevokedError = 6
 )
 
+const (
+	mbDownloadOptCancel = 0
+)
+
 type miniblinkBackend struct {
 	frontend *Frontend
 	mb       *miniblinkLibrary
@@ -129,6 +133,7 @@ var (
 	miniblinkDocumentReadyCallback = w.NewCallback(miniblinkOnDocumentReady)
 	miniblinkLoadURLBeginCallback  = w.NewCallback(miniblinkOnLoadUrlBegin)
 	miniblinkConsoleCallback       = w.NewCallback(miniblinkOnConsole)
+	miniblinkDownloadCallback      = w.NewCallback(miniblinkOnDownloadInBlinkThread)
 )
 
 func newBrowserBackend(f *Frontend) browserBackend {
@@ -183,6 +188,11 @@ func (b *miniblinkBackend) Setup() error {
 	b.mb.onJsQuery(webview, miniblinkOnJsQueryCallback, 0)
 	b.mb.onDocumentReady(webview, miniblinkDocumentReadyCallback, 0)
 	b.mb.onLoadURLBegin(webview, miniblinkLoadURLBeginCallback, 0)
+	if b.mb.supportsDownload() {
+		b.mb.onDownloadInBlinkThread(webview, miniblinkDownloadCallback, 0)
+	} else {
+		b.frontend.logger.Warning("Miniblink DLL does not export download dialog APIs; browser downloads are disabled")
+	}
 	if b.mb.supportsConsole() {
 		b.mb.onConsole(webview, miniblinkConsoleCallback, 0)
 	} else {
@@ -261,14 +271,17 @@ func (b *miniblinkBackend) Focus() {
 }
 
 func (b *miniblinkBackend) Close() {
-	if b.webview == 0 {
+	if b.mb == nil {
 		return
 	}
 
-	webview := b.webview
-	b.webview = 0
-	miniblinkBackends.Delete(int64(webview))
-	b.mb.destroyWebView(webview)
+	if b.webview != 0 {
+		webview := b.webview
+		b.webview = 0
+		miniblinkBackends.Delete(int64(webview))
+		b.mb.destroyWebView(webview)
+	}
+	b.mb.shutdown()
 }
 
 func (b *miniblinkBackend) NotifyParentWindowPositionChanged() {
@@ -457,6 +470,13 @@ func (b *miniblinkBackend) handleLoadURLBegin(rawURL string, job uintptr) bool {
 	return true
 }
 
+func (b *miniblinkBackend) handleDownloadInBlinkThread(webview uintptr, expectedContentLength uintptr, rawURL uintptr, mime uintptr, disposition uintptr, job uintptr, dataBind uintptr) int {
+	if !b.mb.supportsDownload() {
+		return mbDownloadOptCancel
+	}
+	return b.mb.popupDialogAndDownload(webview, expectedContentLength, rawURL, mime, disposition, job, dataBind)
+}
+
 func win32SetBackgroundColour(hwnd w32.HWND, col *options.RGBA) {
 	win32.SetBackgroundColour(hwnd, col.R, col.G, col.B)
 }
@@ -546,6 +566,14 @@ func miniblinkOnConsole(webView uintptr, param uintptr, level uintptr, message u
 		miniblinkString(stackTrace),
 	)
 	return 0
+}
+
+func miniblinkOnDownloadInBlinkThread(webView uintptr, param uintptr, expectedContentLength uintptr, rawURL uintptr, mime uintptr, disposition uintptr, job uintptr, dataBind uintptr) uintptr {
+	backend, ok := miniblinkBackends.Load(int64(webView))
+	if !ok {
+		return mbDownloadOptCancel
+	}
+	return uintptr(backend.(*miniblinkBackend).handleDownloadInBlinkThread(webView, expectedContentLength, rawURL, mime, disposition, job, dataBind))
 }
 
 func miniblinkString(value uintptr) string {
@@ -664,7 +692,10 @@ type miniblinkLibrary struct {
 	cstringsMu sync.Mutex
 	cstrings   map[string][]byte
 
+	shutdownOnce sync.Once
+
 	mbInit                    *w.Proc
+	mbUninit                  *w.Proc
 	mbCreateWebWindow         *w.Proc
 	mbDestroyWebView          *w.Proc
 	mbResize                  *w.Proc
@@ -676,6 +707,9 @@ type miniblinkLibrary struct {
 	mbOnDocumentReady         *w.Proc
 	mbOnLoadUrlBegin          *w.Proc
 	mbOnConsole               *w.Proc
+	mbOnDownloadInBlinkThread *w.Proc
+	mbPopupDialogAndDownload  *w.Proc
+	mbExitMessageLoop         *w.Proc
 	mbNetSetData              *w.Proc
 	mbNetSetMIMEType          *w.Proc
 	mbNetSetHTTPHeaderField   *w.Proc
@@ -713,6 +747,7 @@ func loadMiniblinkLibrary() (*miniblinkLibrary, error) {
 			proc **w.Proc
 		}{
 			{name: "mbInit", proc: &library.mbInit},
+			{name: "mbUninit", proc: &library.mbUninit},
 			{name: "mbCreateWebWindow", proc: &library.mbCreateWebWindow},
 			{name: "mbDestroyWebView", proc: &library.mbDestroyWebView},
 			{name: "mbResize", proc: &library.mbResize},
@@ -749,6 +784,9 @@ func loadMiniblinkLibrary() (*miniblinkLibrary, error) {
 			{name: "mbSetDragDropEnable", proc: &library.mbSetDragDropEnable},
 			{name: "mbSetDragEnable", proc: &library.mbSetDragEnable},
 			{name: "mbOnConsole", proc: &library.mbOnConsole},
+			{name: "mbOnDownloadInBlinkThread", proc: &library.mbOnDownloadInBlinkThread},
+			{name: "mbPopupDialogAndDownload", proc: &library.mbPopupDialogAndDownload},
+			{name: "mbExitMessageLoop", proc: &library.mbExitMessageLoop},
 		}
 		for _, item := range optional {
 			if proc, err := dll.FindProc(item.name); err == nil {
@@ -828,6 +866,15 @@ func (m *miniblinkLibrary) destroyWebView(webview uintptr) {
 	m.mbDestroyWebView.Call(webview)
 }
 
+func (m *miniblinkLibrary) shutdown() {
+	m.shutdownOnce.Do(func() {
+		if m.mbExitMessageLoop != nil {
+			m.mbExitMessageLoop.Call()
+		}
+		m.mbUninit.Call()
+	})
+}
+
 func (m *miniblinkLibrary) resize(webview uintptr, width int, height int) {
 	m.mbResize.Call(webview, uintptr(width), uintptr(height))
 }
@@ -883,6 +930,32 @@ func (m *miniblinkLibrary) onConsole(webview uintptr, callback uintptr, param ui
 		return
 	}
 	m.mbOnConsole.Call(webview, callback, param)
+}
+
+func (m *miniblinkLibrary) supportsDownload() bool {
+	return m.mbOnDownloadInBlinkThread != nil && m.mbPopupDialogAndDownload != nil
+}
+
+func (m *miniblinkLibrary) onDownloadInBlinkThread(webview uintptr, callback uintptr, param uintptr) {
+	if m.mbOnDownloadInBlinkThread == nil {
+		return
+	}
+	m.mbOnDownloadInBlinkThread.Call(webview, callback, param)
+}
+
+func (m *miniblinkLibrary) popupDialogAndDownload(webview uintptr, expectedContentLength uintptr, rawURL uintptr, mime uintptr, disposition uintptr, job uintptr, dataBind uintptr) int {
+	ret, _, _ := m.mbPopupDialogAndDownload.Call(
+		webview,
+		0,
+		expectedContentLength,
+		rawURL,
+		mime,
+		disposition,
+		job,
+		dataBind,
+		0,
+	)
+	return int(ret)
 }
 
 func (m *miniblinkLibrary) netSetMIMEType(job uintptr, contentType string) {

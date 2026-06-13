@@ -441,6 +441,7 @@ func (f *Frontend) Quit() {
 			f.browser.Close()
 		}
 		f.closeMainWindow()
+		w32.PostMainThreadMessage(w32.WM_QUIT, 0, 0)
 		winc.Exit()
 	})
 }
