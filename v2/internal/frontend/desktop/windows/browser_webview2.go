@@ -195,6 +195,10 @@ func (b *webview2Backend) Focus() {
 	b.chromium.Focus()
 }
 
+func (b *webview2Backend) Close() {
+	b.chromium.ShuttingDown()
+}
+
 func (b *webview2Backend) NotifyParentWindowPositionChanged() {
 	if err := b.chromium.NotifyParentWindowPositionChanged(); err != nil {
 		b.frontend.logger.Error("%s", err.Error())

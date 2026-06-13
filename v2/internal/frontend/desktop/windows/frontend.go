@@ -231,9 +231,7 @@ func (f *Frontend) Run(ctx context.Context) error {
 }
 
 func (f *Frontend) WindowClose() {
-	if f.mainWindow != nil {
-		f.mainWindow.Close()
-	}
+	f.closeMainWindow()
 }
 
 func (f *Frontend) RunMainLoop() {
@@ -438,7 +436,25 @@ func (f *Frontend) Quit() {
 	}
 	// Exit must be called on the Main-Thread. It calls PostQuitMessage which sends the WM_QUIT message to the thread's
 	// message queue and our message queue runs on the Main-Thread.
-	f.mainWindow.Invoke(winc.Exit)
+	f.mainWindow.Invoke(func() {
+		if f.browser != nil {
+			f.browser.Close()
+		}
+		f.closeMainWindow()
+		winc.Exit()
+	})
+}
+
+func (f *Frontend) closeMainWindow() {
+	if f.mainWindow == nil {
+		return
+	}
+	hwnd := f.mainWindow.Handle()
+	if hwnd == 0 || !w32.IsWindow(hwnd) {
+		return
+	}
+	f.mainWindow.Close()
+	f.mainWindow.SetHandle(0)
 }
 
 func (f *Frontend) WindowPrint() {

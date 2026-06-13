@@ -260,6 +260,17 @@ func (b *miniblinkBackend) Focus() {
 	}
 }
 
+func (b *miniblinkBackend) Close() {
+	if b.webview == 0 {
+		return
+	}
+
+	webview := b.webview
+	b.webview = 0
+	miniblinkBackends.Delete(int64(webview))
+	b.mb.destroyWebView(webview)
+}
+
 func (b *miniblinkBackend) NotifyParentWindowPositionChanged() {
 }
 
@@ -655,6 +666,7 @@ type miniblinkLibrary struct {
 
 	mbInit                    *w.Proc
 	mbCreateWebWindow         *w.Proc
+	mbDestroyWebView          *w.Proc
 	mbResize                  *w.Proc
 	mbLoadURL                 *w.Proc
 	mbRunJs                   *w.Proc
@@ -702,6 +714,7 @@ func loadMiniblinkLibrary() (*miniblinkLibrary, error) {
 		}{
 			{name: "mbInit", proc: &library.mbInit},
 			{name: "mbCreateWebWindow", proc: &library.mbCreateWebWindow},
+			{name: "mbDestroyWebView", proc: &library.mbDestroyWebView},
 			{name: "mbResize", proc: &library.mbResize},
 			{name: "mbLoadURL", proc: &library.mbLoadURL},
 			{name: "mbRunJs", proc: &library.mbRunJs},
@@ -809,6 +822,10 @@ func (m *miniblinkLibrary) createWebWindow(windowType int, parent uintptr, x int
 		uintptr(height),
 	)
 	return ret
+}
+
+func (m *miniblinkLibrary) destroyWebView(webview uintptr) {
+	m.mbDestroyWebView.Call(webview)
 }
 
 func (m *miniblinkLibrary) resize(webview uintptr, width int, height int) {

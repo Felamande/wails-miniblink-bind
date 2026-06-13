@@ -19,6 +19,7 @@ type browserBackend interface {
 	Show() error
 	Hide() error
 	Focus()
+	Close()
 	NotifyParentWindowPositionChanged()
 	SetPadding(padding browserPadding)
 	SetBackgroundColour(col *options.RGBA) error
